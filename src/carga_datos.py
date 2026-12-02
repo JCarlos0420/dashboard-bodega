@@ -123,6 +123,24 @@ def buscar_fila(hoja, texto: str, columna: str = "B", desde: int = 1) -> int:
     )
 
 
+def _normalizar(texto: str) -> str:
+    import unicodedata
+    t = unicodedata.normalize("NFKD", str(texto)).encode("ascii", "ignore").decode()
+    return " ".join(t.lower().split())
+
+
+def buscar_hoja(wb, nombre: str):
+    """Busca una hoja sin importar mayusculas, tildes ni espacios extra."""
+    objetivo = _normalizar(nombre)
+    for n in wb.sheetnames:
+        if _normalizar(n) == objetivo:
+            return n
+    for n in wb.sheetnames:                      # coincidencia parcial
+        if objetivo in _normalizar(n):
+            return n
+    return None
+
+
 def codigo_de(nombre_indicador: str) -> str:
     """'IND.1 – % de quiebres...' -> 'IND.1'   |   'ERI – ...' -> 'ERI'"""
     return nombre_indicador.split("–")[0].split(" ")[0].strip()
@@ -337,9 +355,10 @@ def cargar_planteamiento(wb) -> dict:
       'objetivos' -> DataFrame con una fila por objetivo especifico, ya
                      ordenado por etapa (CLASIFICAR ... CONTROLAR).
     """
-    if HOJA_PLANTEAMIENTO not in wb.sheetnames:
+    nombre = buscar_hoja(wb, HOJA_PLANTEAMIENTO)
+    if nombre is None:
         return None
-    h = wb[HOJA_PLANTEAMIENTO]
+    h = wb[nombre]
 
     def numero_junto_a(texto, col_texto="D", col_valor="E"):
         try:
@@ -486,9 +505,10 @@ def _tabla_desde_encabezado(h, texto_encabezado: str, columna: str, columnas: li
 
 
 def cargar_flujo_integrado(wb, ruta: Path) -> dict:
-    if HOJA_FLUJO_INTEGRADO not in wb.sheetnames:
+    nombre = buscar_hoja(wb, HOJA_FLUJO_INTEGRADO)
+    if nombre is None:
         return None
-    h = wb[HOJA_FLUJO_INTEGRADO]
+    h = wb[nombre]
 
     # Tabla 1: documentos / formatos del flujo (pasos numerados)
     pasos = _tabla_desde_encabezado(h, "DOCUMENTO / FORMATO", "B", [
@@ -510,7 +530,7 @@ def cargar_flujo_integrado(wb, ruta: Path) -> dict:
         herramientas["etapa"] = [e[1] for e in etapas]
         herramientas = herramientas.sort_values("orden").reset_index(drop=True)
 
-    imagen, extension = extraer_imagen_hoja(ruta, HOJA_FLUJO_INTEGRADO)
+    imagen, extension = extraer_imagen_hoja(ruta, nombre)
     return {"pasos": pasos, "herramientas": herramientas,
             "imagen": imagen, "extension": extension}
 
@@ -549,6 +569,7 @@ def cargar_todo(ruta: Path = RUTA_EXCEL) -> dict:
         "flujo_caja": cargar_flujo_caja(wb),
         "planteamiento": cargar_planteamiento(wb),
         "flujo_integrado": cargar_flujo_integrado(wb, ruta),
+        "hojas_excel": list(wb.sheetnames),
     }
 
 
