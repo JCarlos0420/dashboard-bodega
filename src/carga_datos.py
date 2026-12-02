@@ -16,6 +16,10 @@ Como probarlo (desde la terminal de VS Code, con el .venv activado):
     python src/carga_datos.py
 """
 
+import posixpath
+import re
+import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import openpyxl
@@ -45,16 +49,41 @@ TXT_COSTO_TOTAL = "COSTO OPERATIVO TOTAL ANUAL"
 TXT_MESES = "Concepto / Mes"
 TXT_RESUMEN_SEMAFORO = "Resumen del semáforo"
 
-# Datos que no estan en la hoja de resultados: a que objetivo y herramienta
-# pertenece cada indicador (tomado de O.E 1 a O.E 5 y PLANTEAMIENTO).
-OBJETIVOS = {
-    "ERI": ("Problema principal", "Exactitud del registro de inventarios"),
-    "IND.1": ("O.E 1", "Punto de reorden (ROP) y stock de seguridad"),
-    "IND.2": ("O.E 2", "Conteo cíclico de inventarios"),
-    "IND.3": ("O.E 3", "Kardex digital en Excel"),
-    "IND.4": ("O.E 4", "Clasificación ABC"),
-    "IND.5": ("O.E 5", "5S con control visual"),
+# ORDEN DE APLICACION DE LAS HERRAMIENTAS (etapas del sistema integrado).
+# Para cambiar el orden, solo cambia el numero de "orden".
+#   codigo: (objetivo, orden, etapa, herramienta)
+ETAPAS = {
+    "ERI":   ("Problema principal", 0, "PROBLEMA PRINCIPAL", "Exactitud del registro de inventarios"),
+    "IND.4": ("O.E 4", 1, "CLASIFICAR", "Análisis ABC"),
+    "IND.5": ("O.E 5", 2, "ORDENAR", "5S y control visual"),
+    "IND.3": ("O.E 3", 3, "REGISTRAR", "Kardex en Excel"),
+    "IND.1": ("O.E 1", 4, "REPONER", "ROP + stock de seguridad"),
+    "IND.2": ("O.E 2", 5, "CONTROLAR", "Conteo cíclico + tablero"),
 }
+
+# Mismo orden, pero buscando por objetivo ("O.E 4" -> etapa 1 CLASIFICAR)
+ETAPA_POR_OE = {v[0]: (v[1], v[2], v[3]) for k, v in ETAPAS.items() if k != "ERI"}
+
+
+def etapa_de_texto(texto: str):
+    """'O.E 1 – Revision de stock' -> (4, '4. REPONER'). Sin O.E -> (6, 'Sistema (general)').
+    Si menciona varios O.E (p. ej. 'O.E 2 · O.E 4'), usa el primero."""
+    m = re.match(r"\s*O\.?\s*E\.?\s*(\d)", str(texto))
+    if m and f"O.E {m.group(1)}" in ETAPA_POR_OE:
+        orden, etapa, _ = ETAPA_POR_OE[f"O.E {m.group(1)}"]
+        return orden, f"{orden}. {etapa}"
+    return 6, "Sistema (general)"
+
+
+def etapas_de_texto(texto: str) -> str:
+    """'O.E 1 · O.E 3' -> '3. REGISTRAR · 4. REPONER' (todas las etapas mencionadas)."""
+    t = str(texto)
+    if "O.E" not in t.replace("O. E", "O.E"):
+        return "Sistema (general)"
+    numeros = sorted({ETAPA_POR_OE[f"O.E {n}"][0] for n in re.findall(r"\d", t)
+                      if f"O.E {n}" in ETAPA_POR_OE})
+    nombres = {v[0]: v[1] for v in ETAPA_POR_OE.values()}
+    return " · ".join(f"{o}. {nombres[o]}" for o in numeros) or "Sistema (general)"
 
 
 # ---------------------------------------------------------------------------
@@ -109,11 +138,13 @@ def cargar_resultados(wb) -> pd.DataFrame:
     for r in range(fila_eri, fila_eri + 6):          # ERI + IND.1 ... IND.5
         nombre = valor(h, f"C{r}")
         cod = codigo_de(nombre)
-        objetivo, herramienta = OBJETIVOS.get(cod, ("", ""))
+        objetivo, orden, etapa, herramienta = ETAPAS.get(cod, ("", 9, "", ""))
         filas.append({
             "codigo": cod,
             "nombre_corto": valor(h, f"M{r}"),       # p. ej. 'IND.1 Quiebres'
             "objetivo": objetivo,
+            "orden": orden,
+            "etapa": etapa if cod == "ERI" else f"{orden}. {etapa}",
             "herramienta": herramienta,
             "indicador": nombre.split("–", 1)[-1].strip(),
             "sentido": valor(h, f"L{r}"),            # 'Mayor' o 'Menor' es mejor
@@ -126,7 +157,12 @@ def cargar_resultados(wb) -> pd.DataFrame:
             "tipo_dato_as_is": valor(h, f"J{r}"),
             "tipo_dato_to_be": valor(h, f"K{r}"),
         })
-    df = pd.DataFrame(filas)
+    df = pd.DataFrame(filas).sort_values("orden").reset_index(drop=True)
+    df["etiqueta"] = df.apply(
+        lambda f: "ERI · Problema principal" if f["codigo"] == "ERI"
+        else f"{f['etapa']} · {f['codigo']}",
+        axis=1,
+    )
 
     # Columnas calculadas utiles para los graficos
     df["mejora_pts"] = (df["to_be"] - df["as_is"]) * 100
@@ -215,6 +251,11 @@ def cargar_flujo_caja(wb) -> dict:
     # Los montos de inversion y costos deben ser numeros (texto o vacio -> 0)
     for tabla in (inversion, costos):
         tabla["monto"] = pd.to_numeric(tabla["monto"], errors="coerce").fillna(0.0)
+        etapas = tabla["concepto"].map(etapa_de_texto)
+        tabla["orden"] = [e[0] for e in etapas]
+        tabla["etapa"] = [e[1] for e in etapas]
+    inversion = inversion.sort_values("orden", kind="stable").reset_index(drop=True)
+    costos = costos.sort_values("orden", kind="stable").reset_index(drop=True)
 
     # Flujo mensual: fila "Concepto / Mes" y las 7 filas siguientes
     fila_meses = buscar_fila(h, TXT_MESES)
@@ -243,12 +284,24 @@ def cargar_flujo_caja(wb) -> dict:
         "bc": float(ind("Relación beneficio / costo (B/C)")),
         "recuperacion_mes": int(ind("Periodo de recuperación (mes)")),
         "beneficio_neto_anio1": float(ind("Beneficio neto del año 1")),
-        "decision": ind("DECISIÓN"),
+        "decision_excel": ind("DECISIÓN"),
         "cok_anual": float(ind(TXT_SUPUESTOS_INI)),
         "cok_mensual": float(ind("Tasa de descuento mensual")),
         "inversion_total": float(valor(h, f"C{fila_inv_total}")),
         "costo_operativo_anual": float(valor(h, f"C{fila_costo_total}")),
     }
+
+    # Texto de decision generado aqui (el del Excel depende del idioma de Excel)
+    i = indicadores
+    viable = i["van"] > 0 and i["bc"] > 1 and i["tir_mensual"] > i["cok_mensual"]
+    i["viable"] = viable
+    i["decision"] = (
+        f"{'VIABLE' if viable else 'NO VIABLE'}: VAN = S/ {i['van']:,.2f} "
+        f"{'>' if i['van'] > 0 else '<='} 0, B/C = {i['bc']:.2f} "
+        f"{'>' if i['bc'] > 1 else '<='} 1 y TIR mensual = {i['tir_mensual']:.2%} "
+        f"{'>' if i['tir_mensual'] > i['cok_mensual'] else '<='} "
+        f"COK mensual = {i['cok_mensual']:.2%}."
+    )
 
     return {
         "supuestos": supuestos,
@@ -257,6 +310,209 @@ def cargar_flujo_caja(wb) -> dict:
         "flujo": flujo,
         "indicadores": indicadores,
     }
+
+
+# ---------------------------------------------------------------------------
+# 5b. HOJA PLANTEAMIENTO (matriz del trabajo)
+# ---------------------------------------------------------------------------
+HOJA_PLANTEAMIENTO = "PLANTEAMIENTO"
+
+
+def _texto(hoja, celda: str, quitar_titulo: bool = False):
+    """Lee una celda de texto sin fallar si esta vacia.
+    quitar_titulo=True quita la primera linea tipo 'As-Is' o 'Conclusion...'."""
+    v = hoja[celda].value
+    if v is None:
+        return ""
+    t = str(v).strip()
+    if quitar_titulo and "\n\n" in t:
+        t = t.split("\n\n", 1)[1].strip()
+    return t
+
+
+def cargar_planteamiento(wb) -> dict:
+    """
+    Devuelve:
+      'general'   -> dict con problema, objetivo general, ERI, etc.
+      'objetivos' -> DataFrame con una fila por objetivo especifico, ya
+                     ordenado por etapa (CLASIFICAR ... CONTROLAR).
+    """
+    if HOJA_PLANTEAMIENTO not in wb.sheetnames:
+        return None
+    h = wb[HOJA_PLANTEAMIENTO]
+
+    def numero_junto_a(texto, col_texto="D", col_valor="E"):
+        try:
+            r = buscar_fila(h, texto, columna=col_texto)
+            v = h[f"{col_valor}{r}"].value
+            return float(v) if isinstance(v, (int, float)) else None
+        except ValueError:
+            return None
+
+    general = {
+        "problema_titulo": _texto(h, "B2"),
+        "problema": _texto(h, "B9"),
+        "variable": _texto(h, "L2"),
+        "sistema": _texto(h, "L3"),
+        "objetivo_general": _texto(h, "P3"),
+        "eri_as_is": _texto(h, "T3", True),
+        "eri_to_be": _texto(h, "U3", True),
+        "eri_estandar": _texto(h, "V3", True),
+        "ee_as_is": _texto(h, "Y3", True),
+        "ee_to_be": _texto(h, "Z3", True),
+        "conclusion_general": _texto(h, "AD2", True),
+        "recomendacion_general": _texto(h, "AF2", True),
+        "indicador_principal": _texto(h, "D8"),
+        "eri_valor": numero_junto_a("% Exactitud") or numero_junto_a(" % Exactitud"),
+        "brecha": numero_junto_a("Brecha", col_texto="D"),
+        "valor_referencia": numero_junto_a("Valor referencia"),
+        "fuente_referencia": _texto(h, "D12"),
+        "impacto_economico": numero_junto_a("Impacto económico"),
+        "impacto_pct_facturacion": numero_junto_a("Valor %"),
+        "facturacion_anual": h["D19"].value if isinstance(h["D19"].value, (int, float)) else None,
+        "referencia_bibliografica": _texto(h, "C29"),
+    }
+    # ERI y brecha estan en la fila siguiente a su etiqueta / en la misma fila
+    if general["eri_valor"] is None and isinstance(h["E8"].value, (int, float)):
+        general["eri_valor"] = float(h["E8"].value)
+    if general["brecha"] is None and isinstance(h["E6"].value, (int, float)):
+        general["brecha"] = float(h["E6"].value)
+
+    # Bloques de los 5 objetivos: la fila con 'Objetivo n' en la columna P es el
+    # encabezado; los datos estan en la fila siguiente.
+    objetivos = []
+    for n in range(1, 6):
+        try:
+            r = buscar_fila(h, f"Objetivo {n}", columna="P") + 1
+        except ValueError:
+            continue
+        orden, etapa, herramienta_corta = ETAPA_POR_OE.get(f"O.E {n}", (9, "", ""))
+        objetivos.append({
+            "orden": orden,
+            "etapa": f"{orden}. {etapa}",
+            "herramienta_corta": herramienta_corta,
+            "objetivo": f"O.E {n}",
+            "motivo": _texto(h, f"H{r}"),
+            "causa_raiz": _texto(h, f"J{r}"),
+            "indicador": _texto(h, f"L{r}"),
+            "herramienta": _texto(h, f"N{r}"),
+            "objetivo_especifico": _texto(h, f"P{r}"),
+            "articulo": _texto(h, f"R{r}"),
+            "as_is": _texto(h, f"T{r}"),
+            "to_be": _texto(h, f"U{r}"),
+            "estandar": _texto(h, f"V{r}"),
+            "ee_as_is": _texto(h, f"Y{r}"),
+            "ee_to_be": _texto(h, f"Z{r}"),
+            "otros_impactos": _texto(h, f"AB{r}"),
+            "conclusion": _texto(h, f"AD{r}"),
+            "recomendacion": _texto(h, f"AF{r}"),
+        })
+    df = pd.DataFrame(objetivos)
+    if not df.empty:
+        df = df.sort_values("orden").reset_index(drop=True)
+    return {"general": general, "objetivos": df}
+
+
+# ---------------------------------------------------------------------------
+# 5c. HOJA FLUJO INTEGRADO (diagrama + tablas)
+# ---------------------------------------------------------------------------
+HOJA_FLUJO_INTEGRADO = "Flujo integrado"
+
+_NS = {
+    "m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "rel": "http://schemas.openxmlformats.org/package/2006/relationships",
+}
+
+
+def _rels(z: zipfile.ZipFile, ruta_xml: str) -> dict:
+    """Lee el archivo .rels de una parte del Excel: {Id: ruta_destino}."""
+    carpeta, nombre = posixpath.split(ruta_xml)
+    ruta_rels = posixpath.join(carpeta, "_rels", nombre + ".rels")
+    if ruta_rels not in z.namelist():
+        return {}
+    raiz = ET.fromstring(z.read(ruta_rels))
+    salida = {}
+    for rel in raiz.findall("rel:Relationship", _NS):
+        destino = rel.get("Target")
+        if destino.startswith("/"):
+            destino = destino.lstrip("/")
+        else:
+            destino = posixpath.normpath(posixpath.join(carpeta, destino))
+        salida[rel.get("Id")] = destino
+    return salida
+
+
+def extraer_imagen_hoja(ruta: Path, nombre_hoja: str):
+    """
+    Saca del Excel la imagen (la mas grande) pegada en una hoja.
+    Devuelve (bytes, extension) o (None, None) si la hoja no tiene imagen.
+    """
+    try:
+        with zipfile.ZipFile(ruta) as z:
+            libro = ET.fromstring(z.read("xl/workbook.xml"))
+            rid = None
+            for hoja in libro.find("m:sheets", _NS):
+                if hoja.get("name") == nombre_hoja:
+                    rid = hoja.get(f"{{{_NS['r']}}}id")
+            if rid is None:
+                return None, None
+            ruta_hoja = _rels(z, "xl/workbook.xml")[rid]
+            imagenes = []
+            for destino in _rels(z, ruta_hoja).values():
+                if "/drawings/" in destino and destino.endswith(".xml"):
+                    for img in _rels(z, destino).values():
+                        if "/media/" in img:
+                            imagenes.append(img)
+            if not imagenes:
+                return None, None
+            mayor = max(imagenes, key=lambda n: z.getinfo(n).file_size)
+            return z.read(mayor), mayor.rsplit(".", 1)[-1].lower()
+    except (KeyError, zipfile.BadZipFile, ET.ParseError):
+        return None, None
+
+
+def _tabla_desde_encabezado(h, texto_encabezado: str, columna: str, columnas: list):
+    """Lee una tabla: busca su encabezado y lee filas hasta la primera vacia."""
+    try:
+        r = buscar_fila(h, texto_encabezado, columna=columna) + 1
+    except ValueError:
+        return pd.DataFrame(columns=[c[1] for c in columnas])
+    filas = []
+    while r <= h.max_row and h[f"B{r}"].value not in (None, ""):
+        filas.append({nombre: _texto(h, f"{col}{r}") for col, nombre in columnas})
+        r += 1
+    return pd.DataFrame(filas)
+
+
+def cargar_flujo_integrado(wb, ruta: Path) -> dict:
+    if HOJA_FLUJO_INTEGRADO not in wb.sheetnames:
+        return None
+    h = wb[HOJA_FLUJO_INTEGRADO]
+
+    # Tabla 1: documentos / formatos del flujo (pasos numerados)
+    pasos = _tabla_desde_encabezado(h, "DOCUMENTO / FORMATO", "B", [
+        ("B", "documento"), ("C", "oe"), ("D", "integracion"),
+    ])
+    if not pasos.empty:
+        pasos.insert(0, "n", range(1, len(pasos) + 1))
+        pasos["etapa"] = pasos["oe"].map(etapas_de_texto)
+
+    # Tabla 2: funcion y coherencia de cada herramienta en el sistema
+    herramientas = _tabla_desde_encabezado(h, "Función en el sistema", "C", [
+        ("B", "herramienta"), ("C", "funcion"), ("D", "recibe_de"),
+        ("E", "entrega_a"), ("F", "indicador"), ("H", "pasos_del_flujo"),
+        ("I", "coherencia"), ("J", "observacion"),
+    ])
+    if not herramientas.empty:
+        etapas = herramientas["herramienta"].map(etapa_de_texto)
+        herramientas["orden"] = [e[0] for e in etapas]
+        herramientas["etapa"] = [e[1] for e in etapas]
+        herramientas = herramientas.sort_values("orden").reset_index(drop=True)
+
+    imagen, extension = extraer_imagen_hoja(ruta, HOJA_FLUJO_INTEGRADO)
+    return {"pasos": pasos, "herramientas": herramientas,
+            "imagen": imagen, "extension": extension}
 
 
 def cargar_resumen_semaforo_excel(wb) -> dict:
@@ -291,6 +547,8 @@ def cargar_todo(ruta: Path = RUTA_EXCEL) -> dict:
         "semaforo_parametros": semaforo,
         "semaforo_resumen_excel": cargar_resumen_semaforo_excel(wb),
         "flujo_caja": cargar_flujo_caja(wb),
+        "planteamiento": cargar_planteamiento(wb),
+        "flujo_integrado": cargar_flujo_integrado(wb, ruta),
     }
 
 

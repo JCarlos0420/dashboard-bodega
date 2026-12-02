@@ -67,8 +67,12 @@ def grafico_indicador(f: pd.Series) -> go.Figure:
     fig.update_yaxes(range=[0, max(tope * 1.25, 10)], ticksuffix=" %")
 
     flecha = "↑ mayor es mejor" if f["sentido"] == "Mayor" else "↓ menor es mejor"
+    if f["codigo"] == "ERI":
+        encabezado = f"<b>Problema principal</b> · {f['nombre_corto']}"
+    else:
+        encabezado = f"<b>{f['etapa']}</b> · {f['herramienta']} ({f['objetivo']})"
     titulo = (
-        f"<b>{f['objetivo']}</b> · {f['nombre_corto']}"
+        encabezado +
         f"<br><span style='font-size:12px;color:{TINTA}'>{f['indicador']} ({flecha})</span>"
     )
     return _estilo_base(fig, titulo)
@@ -77,7 +81,7 @@ def grafico_indicador(f: pd.Series) -> go.Figure:
 def grafico_impacto(resultados: pd.DataFrame) -> go.Figure:
     """Impacto economico anual (S/) antes vs despues, por objetivo especifico."""
     obj = resultados[resultados["codigo"] != "ERI"]
-    etiquetas = obj["objetivo"] + "<br>" + obj["herramienta"].str.slice(0, 22)
+    etiquetas = obj["etapa"] + "<br>" + obj["herramienta"]
 
     fig = go.Figure()
     fig.add_trace(go.Bar(
@@ -118,7 +122,7 @@ def grafico_semaforo(resultados: pd.DataFrame) -> go.Figure:
     Tablero tipo semaforo: una fila por indicador y dos columnas (As-Is, To-Be).
     Cada circulo se pinta con su color y muestra el valor del indicador.
     """
-    nombres = resultados["nombre_corto"].tolist()[::-1]   # ERI arriba
+    nombres = resultados["etiqueta"].tolist()[::-1]   # ERI arriba, luego etapas 1..5
     filas = resultados.iloc[::-1]
 
     fig = go.Figure()
@@ -220,16 +224,21 @@ def grafico_flujo(flujo: pd.DataFrame) -> go.Figure:
 
 
 def grafico_costos(costos: pd.DataFrame) -> go.Figure:
-    """Costos operativos anuales por objetivo (barras horizontales)."""
-    df = costos.sort_values("monto")
+    """Costos operativos anuales, ordenados por etapa (1. CLASIFICAR arriba)."""
+    df = costos.iloc[::-1]          # Plotly dibuja de abajo hacia arriba
+    def corto(c):
+        partes = str(c).split("–", 1)
+        return (partes[1] if len(partes) > 1 else partes[0]).strip()[:42]
+    etiquetas = [f"{e} – {corto(c)}" for e, c in zip(df["etapa"], df["concepto"])]
     fig = go.Figure(go.Bar(
         x=df["monto"],
-        y=df["concepto"].str.slice(0, 45),
+        y=etiquetas,
         orientation="h",
         marker_color=AZUL,
         text=[f"S/ {v:,.2f}" for v in df["monto"]],
         textposition="outside",
         hovertemplate="%{y}<br>S/ %{x:,.2f} al año<extra></extra>",
     ))
-    fig.update_xaxes(tickprefix="S/ ", range=[0, df["monto"].max() * 1.3])
-    return _estilo_base(fig, "<b>Costos operativos anuales por objetivo</b>", 330)
+    fig.update_xaxes(tickprefix="S/ ", range=[0, df["monto"].max() * 1.35])
+    altura = max(330, 60 + 38 * len(df))
+    return _estilo_base(fig, "<b>Costos operativos anuales por etapa</b>", altura)
