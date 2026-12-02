@@ -564,7 +564,13 @@ def mostrar_diagrama(imagen: bytes, extension: str, zoom: int) -> None:
 def pagina_flujo_integrado(datos: dict) -> None:
     fi = datos.get("flujo_integrado")
     if not fi:
-        st.warning("No se encontró la hoja 'Flujo integrado' en el Excel.")
+        st.warning(
+            "No se encontró la hoja **'Flujo integrado'** en el Excel que está leyendo "
+            "el dashboard (data/Esquema_Proyecto_Final.xlsx). Probablemente es una "
+            "versión anterior: reemplázalo por el Excel más reciente."
+        )
+        with st.expander("Ver las hojas que sí tiene el Excel cargado"):
+            st.write(", ".join(datos.get("hojas_excel", [])))
         return
 
     st.subheader("Flujo de proceso integrado – Sistema de gestión de inventarios")
